@@ -21,8 +21,20 @@ One stretch of a Transcript: a start time, an end time, and the text spoken betw
 _Avoid_: Line, cue, chunk
 
 **Source**:
-Where a Transcript came from: `captions` when taken from uploader-written Captions, `auto-captions` when taken from Captions YouTube produced automatically, `generated` when produced by Speech Recognition. A video has at most one Transcript per language, whatever its Source.
+Where a Transcript came from: `captions` when taken from uploader-written Captions, `auto-captions` when taken from Captions YouTube produced automatically, `subtitles` or `auto-subtitles` when supplied by another site, and `generated` when produced by Speech Recognition. Media has at most one Transcript per language, whatever its Source.
 _Avoid_: Origin, provider
+
+**Media Identity**:
+The stable cache identity of media: a YouTube video ID, another site's extractor and media ID resolved by `yt-dlp`, or a SHA-256 content hash for a local file. Different URLs that resolve to the same media share a Media Identity.
+_Avoid_: Filename, cache key, video ID (for non-YouTube media)
+
+**Frame Sheet**:
+One PNG containing video frames sampled evenly across the media's duration, with any explicitly requested times added and a timestamp label on every cell.
+_Avoid_: Storyboard, thumbnail, contact sheet (when used as the artifact's formal name)
+
+**Uncertain**:
+A flag on a generated Transcript when its text repeats the same four-token sequence three or more times in one Segment. Recognition that returns a Segment beyond the audio duration is rejected instead.
+_Avoid_: Confident, accurate
 
 **Speech Recognition**:
 Producing a Transcript from a video's audio on this machine, without YouTube's involvement.

@@ -456,13 +456,30 @@ class LibraryCache:
                 ],
             )
 
+    def transcript_media_id(self, target: str) -> str | None:
+        row = self._require_conn().execute(
+            "SELECT video_id FROM transcript_targets WHERE target = ?", (target,)
+        ).fetchone()
+        return row["video_id"] if row is not None else None
+
+    def remember_transcript_target(self, target: str, video_id: str) -> None:
+        conn = self._require_conn()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO transcript_targets (target, video_id) VALUES (?, ?)
+                ON CONFLICT(target) DO UPDATE SET video_id = excluded.video_id
+                """,
+                (target, video_id),
+            )
+
     def load_transcript(
         self, video_id: str, *, language: str | None
     ) -> CachedTranscript | None:
         """Load one Transcript; without a language, the video's original one."""
         rows = self._require_conn().execute(
             """
-            SELECT video_id, language, source, segments, original, fetched_at
+            SELECT video_id, language, source, segments, original, uncertain, fetched_at
             FROM transcripts
             WHERE video_id = ?
             ORDER BY fetched_at DESC
@@ -486,6 +503,7 @@ class LibraryCache:
                     Segment(start=start, end=end, text=text)
                     for start, end, text in json.loads(row["segments"])
                 ),
+                uncertain=bool(row["uncertain"]),
             ),
             fetched_at=row["fetched_at"],
         )
@@ -503,13 +521,14 @@ class LibraryCache:
             conn.execute(
                 """
                 INSERT INTO transcripts (
-                    video_id, language, source, segments, original, fetched_at
+                    video_id, language, source, segments, original, uncertain, fetched_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(video_id, language) DO UPDATE SET
                     source = excluded.source,
                     segments = excluded.segments,
                     original = MAX(original, excluded.original),
+                    uncertain = excluded.uncertain,
                     fetched_at = excluded.fetched_at
                 """,
                 (
@@ -523,6 +542,7 @@ class LibraryCache:
                         ]
                     ),
                     int(original),
+                    int(transcript.uncertain),
                     fetched_at,
                 ),
             )
@@ -736,18 +756,26 @@ class LibraryCache:
                 available INTEGER NOT NULL,
                 fetched_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS transcript_targets (
+                target TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS transcripts (
                 video_id TEXT NOT NULL,
                 language TEXT NOT NULL,
                 source TEXT NOT NULL,
                 segments TEXT NOT NULL,
                 original INTEGER NOT NULL,
+                uncertain INTEGER NOT NULL DEFAULT 0,
                 fetched_at TEXT NOT NULL,
                 PRIMARY KEY (video_id, language)
             );
             """
         )
         self._ensure_column("playlists", "fetched_at", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column(
+            "transcripts", "uncertain", "INTEGER NOT NULL DEFAULT 0"
+        )
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
         conn = self._require_conn()
