@@ -99,45 +99,53 @@ youtube cache clear
 
 `cache clear` deletes the SQLite file only. `auth logout --wipe` deletes tokens and the cache. Neither removes `client_secret.json`.
 
-## Transcripts
+## Transcripts and frame sheets
 
 ```
-youtube video transcript <id-or-url>
-youtube video transcript <id-or-url> --lang fr
-youtube video transcript <id-or-url> --table
-youtube video transcript <id-or-url> --text
-youtube video transcript <id-or-url> --generate
+youtube video transcript <id-url-or-local-file>
+youtube video transcript <target> --lang fr
+youtube video transcript <target> --table
+youtube video transcript <target> --text
+youtube video transcript <target> --generate
+youtube video frames <id-url-or-local-file>
+youtube video frames <target> --at 42.5
 ```
 
-Returns a video's Transcript by taking its Captions from YouTube, or by running Speech Recognition on this machine when it has none. It needs no `auth login` and works for any public video, in the library or not. The argument is a bare video ID, a `watch?v=` URL or a `youtu.be/` URL; `youtube video get` accepts the same forms.
+`video transcript` returns a video's Transcript from site-supplied subtitles or local Speech Recognition. It needs no `auth login` and accepts a bare YouTube ID, a YouTube URL, any URL `yt-dlp` resolves, or a local media file. Local files are read directly without network access or a caption lookup. `youtube video get` still accepts only the YouTube forms.
 
-This command needs an optional extra, because it uses `yt-dlp` and `mlx-whisper` rather than the official API (see `docs/adr/0001-unofficial-download-path-for-transcripts.md`):
+These media commands use `yt-dlp`; Speech Recognition also uses `mlx-whisper`. Install the optional extra for remote media and generated Transcripts (see `docs/adr/0001-unofficial-download-path-for-transcripts.md`):
 
 ```bash
 uv sync --extra transcripts
 ```
 
-Without the extra the command exits with `transcripts_extra_missing` and prints that line. No other command depends on it.
+Without the extra the command exits with `transcripts_extra_missing` and prints that line. No library command depends on it.
 
-- Uploader-written Captions are preferred (`source: captions`); otherwise YouTube's automatic ones are used (`source: auto-captions`). Machine-translated tracks are never used.
-- `--lang <code>` picks the language. Without it, the video's original language is used.
-- A video with no Captions in its original language gets a Transcript from Speech Recognition instead (`source: generated`). `--generate` skips Captions and goes straight to Speech Recognition.
-- The Transcript is stored in the Library Cache, one per video and language. A second call is served from the cache; `--fresh` refetches and `--offline` never fetches or generates. `--generate` is served from the cache only when the cached Transcript is already `generated`; otherwise it runs and replaces what is cached, and `--generate --fresh` always reruns. `cache status` reports a `transcripts` count.
-- Output is JSON by default: `data` holds `video_id`, `language`, `source` and `segments`, each Segment with `start`, `end` (seconds) and `text`. `--table` prints one Segment per row with its start time; `--text` prints the text only, one Segment per line. The two cannot be combined.
-- Restricted videos (age-gated, members-only, private) fail with `video_restricted`. Browser cookies are never passed to `yt-dlp`.
+- Uploader-written YouTube Captions are preferred (`source: captions`), then YouTube's automatic ones (`source: auto-captions`). Other sites use `subtitles` and `auto-subtitles`. Machine-translated tracks are never used.
+- `--lang <code>` picks the language. Without it, the media's original language is used when known.
+- Media without a suitable subtitle track gets a Transcript from Speech Recognition (`source: generated`). `--generate` skips subtitle tracks.
+- Transcripts are cached one per media and language. YouTube uses its video ID, other remote media uses its resolved extractor and media ID, and local files use a SHA-256 content hash. URLs resolving to the same media share an entry. `--fresh` refetches and `--offline` never fetches or generates. `cache status` reports a `transcripts` count.
+- Output is JSON by default: `data` holds `video_id`, `language`, `source` and `segments`, each Segment with `start`, `end` (seconds) and `text`. Recognition with a repeated four-token sequence three or more times adds `uncertain: true`; a Segment beyond the probed audio duration is rejected. `--table` prints one Segment per row; `--text` prints only the text.
+- Site authentication is off by default. `--cookies <file>` passes a cookie file to `yt-dlp`; it must be outside the repository and have owner-only permissions (`chmod 600`). `--cookies-from-browser <browser>` reads an existing browser profile's cookies without launching a browser. The two flags cannot be combined, and cookie values are never logged.
+- Restricted videos (age-gated, members-only, private) fail with `video_restricted`.
+
+`video frames` downloads remote video when necessary, samples 12 cells evenly across its duration, and writes one PNG Frame Sheet with a timestamp label on every cell. Repeat `--at <seconds>` to add specific cells. Output JSON has `data.path`, `data.duration` and `data.times`; it is independent of transcript output. Sheets are written under `~/.cache/youtube-cli/frames` (or `YOUTUBE_CACHE_DIR/frames`), and failed downloads or renders leave no partial PNG.
+
+Both media commands need `ffmpeg` and `ffprobe` on `PATH` when they probe or render media. Install them with `brew install ffmpeg`.
 
 | Error code | Exit | Meaning |
 | --- | --- | --- |
-| `no_captions` | 7 | The video has no Captions in the requested language, and that language is not the one spoken, so Speech Recognition cannot produce it either. |
+| `no_captions` | 7 | The media has no subtitles in the requested language, and that language is not the one spoken, so Speech Recognition cannot produce it either. |
 | `transcripts_extra_missing` | 8 | The `transcripts` extra is not installed. |
 | `video_restricted` | 9 | The video is age-gated, members-only or private. |
+| `media_tools_missing` | 10 | `ffmpeg` or `ffprobe` is missing. |
 
 ### Speech Recognition
 
-Speech Recognition runs locally with `mlx-whisper`, so it needs an Apple Silicon Mac (elsewhere the extra installs without it and only Captions work) and `ffmpeg` on the `PATH`. Nothing is sent to a cloud service.
+Speech Recognition runs locally with `mlx-whisper`, so it needs an Apple Silicon Mac. Nothing is sent to a cloud service.
 
 - The model defaults to large-v3 (`mlx-community/whisper-large-v3-mlx`). Set `YOUTUBE_WHISPER_MODEL` to another Hugging Face repo or a local model directory to change it, for example `YOUTUBE_WHISPER_MODEL=mlx-community/whisper-large-v3-turbo`.
 - The model is downloaded on first use (about 3 GB for large-v3) into the Hugging Face cache, with a notice on stderr. Later runs reuse it.
-- The video's audio is downloaded with `yt-dlp` to a temporary directory and deleted when the run ends, whether it succeeds or fails.
+- Remote audio is downloaded with `yt-dlp` to a temporary directory and deleted when the run ends, whether it succeeds or fails.
 - `--lang` is passed to the engine; without it the engine detects the spoken language. Chinese is prompted towards Simplified script with punctuation.
 - Progress goes to stderr; stdout holds only the result.

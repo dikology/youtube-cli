@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import html
 import importlib
 import json
 import platform
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
@@ -12,13 +18,21 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
 from urllib.parse import parse_qs, urlparse
 
-from youtube_cli.youtube import NetworkError, NotFoundError
+from youtube_cli.youtube import NetworkError, NotFoundError, parse_video_id
 
-Source = Literal["captions", "auto-captions", "generated"]
+Source = Literal[
+    "captions", "auto-captions", "subtitles", "auto-subtitles", "generated"
+]
 
 INSTALL_HINT = "uv sync --extra transcripts"
-_SOURCE_PREFERENCE: tuple[Source, ...] = ("captions", "auto-captions")
+_SOURCE_PREFERENCE: tuple[Source, ...] = (
+    "captions",
+    "subtitles",
+    "auto-captions",
+    "auto-subtitles",
+)
 _CAPTION_FORMAT = "json3"
+_SUBTITLE_FORMATS = ("json3", "vtt", "ttml", "srt")
 # yt-dlp's language_preference for the original audio track; its "default"
 # track ranks lower and may be a dub picked for the viewer's locale.
 _ORIGINAL_AUDIO = 10
@@ -40,6 +54,7 @@ class Transcript:
     language: str
     source: Source
     segments: tuple[Segment, ...]
+    uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +63,7 @@ class CaptionTrack:
     source: Source
     translated: bool = False
     ref: str = ""
+    format: str = _CAPTION_FORMAT
 
 
 @dataclass(frozen=True)
@@ -57,15 +73,29 @@ class VideoCaptions:
 
 
 class CaptionSource(Protocol):
-    def list_captions(self, video_id: str) -> VideoCaptions: ...
+    def list_captions(self, target: str) -> VideoCaptions: ...
 
     def fetch_segments(
-        self, video_id: str, track: CaptionTrack
+        self, target: str, track: CaptionTrack
     ) -> tuple[Segment, ...]: ...
 
 
+@dataclass(frozen=True)
+class ResolvedMedia:
+    video_id: str
+    captions: VideoCaptions
+
+
+class MediaSource(CaptionSource, Protocol):
+    def resolve(self, target: str) -> ResolvedMedia: ...
+
+
 class AudioSource(Protocol):
-    def download(self, video_id: str, directory: Path) -> Path: ...
+    def download(self, target: str, directory: Path) -> Path: ...
+
+
+class AudioInspector(Protocol):
+    def duration(self, audio: Path) -> float: ...
 
 
 class SpeechRecognizer(Protocol):
@@ -90,6 +120,18 @@ class VideoRestrictedError(TranscriptError):
 
 class TranscriptsExtraMissingError(TranscriptError):
     pass
+
+
+class MediaToolsMissingError(TranscriptError):
+    pass
+
+
+def require_media_tools() -> None:
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        raise MediaToolsMissingError(
+            f"missing {' and '.join(missing)}; install them with: brew install ffmpeg"
+        )
 
 
 def language_matches(wanted: str, language: str) -> bool:
@@ -144,12 +186,14 @@ def generate_transcript(
     model: str,
     audio: AudioSource,
     recognizer: SpeechRecognizer,
+    inspector: AudioInspector,
+    target: str,
     progress: Callable[[str], None],
 ) -> Transcript:
     """Speech Recognition over the video's audio, which is deleted afterwards."""
     with tempfile.TemporaryDirectory(prefix="youtube-cli-") as directory:
         progress(f"downloading audio for {video_id}")
-        path = audio.download(video_id, Path(directory))
+        path = audio.download(target, Path(directory))
         spoken = (
             _engine_language(language)
             if language is not None
@@ -162,12 +206,29 @@ def generate_transcript(
             language=spoken,
             prompt=CHINESE_PROMPT if spoken == "zh" else None,
         )
+        duration = inspector.duration(path)
+        if any(segment.end > duration for segment in segments):
+            raise TranscriptError(
+                "Speech Recognition returned a segment beyond the audio duration"
+            )
     return Transcript(
         video_id=video_id,
         language=language or spoken,
         source="generated",
         segments=segments,
+        uncertain=any(_has_repeated_sequence(segment.text) for segment in segments),
     )
+
+
+def _has_repeated_sequence(text: str) -> bool:
+    tokens = text.casefold().split()
+    counts: dict[tuple[str, ...], int] = {}
+    for index in range(max(0, len(tokens) - 3)):
+        sequence = tuple(tokens[index : index + 4])
+        counts[sequence] = counts.get(sequence, 0) + 1
+        if counts[sequence] >= 3:
+            return True
+    return False
 
 
 def _engine_language(language: str) -> str:
@@ -201,15 +262,15 @@ class InMemoryCaptionSource:
         self.network_error = network_error
         self.list_calls: list[str] = []
 
-    def list_captions(self, video_id: str) -> VideoCaptions:
-        self.list_calls.append(video_id)
+    def list_captions(self, target: str) -> VideoCaptions:
+        self.list_calls.append(target)
         if self.network_error:
             raise NetworkError("network failure")
         if self.restricted:
-            raise VideoRestrictedError(f"video {video_id} is restricted")
-        video = self.videos.get(video_id)
+            raise VideoRestrictedError(f"video {target} is restricted")
+        video = self.videos.get(target)
         if video is None:
-            raise NotFoundError(f"video {video_id} not found")
+            raise NotFoundError(f"video {target} not found")
         return VideoCaptions(
             original_language=video.original_language,
             tracks=tuple(
@@ -224,9 +285,21 @@ class InMemoryCaptionSource:
         )
 
     def fetch_segments(
-        self, video_id: str, track: CaptionTrack
+        self, target: str, track: CaptionTrack
     ) -> tuple[Segment, ...]:
-        return self.videos[video_id].tracks[int(track.ref)].segments
+        return self.videos[target].tracks[int(track.ref)].segments
+
+
+class InMemoryMediaSource(InMemoryCaptionSource):
+    def __init__(self, media: dict[str, tuple[str, FakeVideo]]) -> None:
+        super().__init__({target: video for target, (_, video) in media.items()})
+        self._media = media
+        self.resolutions: list[str] = []
+
+    def resolve(self, target: str) -> ResolvedMedia:
+        self.resolutions.append(target)
+        video_id, _ = self._media[target]
+        return ResolvedMedia(video_id=video_id, captions=self.list_captions(target))
 
 
 class InMemoryAudioSource:
@@ -235,14 +308,26 @@ class InMemoryAudioSource:
         self.downloads: list[str] = []
         self.paths: list[Path] = []
 
-    def download(self, video_id: str, directory: Path) -> Path:
-        self.downloads.append(video_id)
-        path = directory / f"{video_id}.m4a"
+    def download(self, target: str, directory: Path) -> Path:
+        self.downloads.append(target)
+        name = parse_video_id(target) or hashlib.sha256(target.encode()).hexdigest()
+        path = directory / f"{name}.m4a"
         path.write_bytes(b"audio")
         self.paths.append(path)
         if self.network_error:
             raise NetworkError("network failure")
         return path
+
+
+@dataclass
+class InMemoryAudioInspector:
+    duration_seconds: float = 60.0
+
+    def __init__(self, *, duration: float = 60.0) -> None:
+        self.duration_seconds = duration
+
+    def duration(self, audio: Path) -> float:
+        return self.duration_seconds
 
 
 @dataclass(frozen=True)
@@ -307,7 +392,7 @@ class _SilentLogger:
         pass
 
 
-def _import_extra(module: str) -> Any:
+def import_extra(module: str) -> Any:
     try:
         return importlib.import_module(module)
     except ImportError as exc:
@@ -316,7 +401,7 @@ def _import_extra(module: str) -> Any:
         ) from exc
 
 
-def _with_yt_dlp(
+def with_yt_dlp(
     yt_dlp: Any, video_id: str, options: dict[str, object], action: Callable[[Any], Any]
 ) -> Any:
     options = {
@@ -333,62 +418,182 @@ def _with_yt_dlp(
         raise _translate_error(video_id, exc) from exc
 
 
-def _watch_url(video_id: str) -> str:
-    return f"https://www.youtube.com/watch?v={video_id}"
+def target_url(target: str) -> str:
+    video_id = parse_video_id(target)
+    return f"https://www.youtube.com/watch?v={video_id}" if video_id else target
+
+
+def _captions_from(info: dict[str, object], target: str) -> VideoCaptions:
+    parsed = urlparse(target)
+    host = (parsed.hostname or "").lower()
+    youtube = (
+        parse_video_id(target) is not None
+        or host == "youtu.be"
+        or host == "youtube.com"
+        or host.endswith(".youtube.com")
+    )
+    tracks = (
+        *_tracks_from(info.get("subtitles"), source="captions" if youtube else "subtitles"),
+        *_tracks_from(
+            info.get("automatic_captions"),
+            source="auto-captions" if youtube else "auto-subtitles",
+        ),
+    )
+    return VideoCaptions(
+        original_language=_original_language(info, tracks), tracks=tracks
+    )
+
+
+def _resolved_media_id(info: dict[str, object], target: str) -> str:
+    site = _as_str(info.get("extractor_key") or info.get("extractor"))
+    media_id = _as_str(info.get("id"))
+    if site and media_id:
+        return f"{site}:{media_id}"
+    canonical = _as_str(info.get("webpage_url")) or target
+    return f"url:{hashlib.sha256(canonical.encode()).hexdigest()}"
+
+
+def validate_cookie_file(cookie_file: Path) -> Path:
+    path = cookie_file.expanduser().resolve()
+    repository = Path(__file__).resolve().parents[2]
+    if (
+        not path.is_file()
+        or path.is_relative_to(repository)
+        or path.stat().st_mode & 0o077
+    ):
+        raise TranscriptError(
+            "cookie file must be outside the repository and have owner-only "
+            "permissions (chmod 600)"
+        )
+    return path
+
+
+def cookie_options(
+    cookie_file: Path | None, cookies_from_browser: str | None
+) -> dict[str, object]:
+    if cookie_file is not None:
+        return {"cookiefile": str(validate_cookie_file(cookie_file))}
+    if cookies_from_browser is not None:
+        return {"cookiesfrombrowser": (cookies_from_browser,)}
+    return {}
 
 
 class LiveCaptionSource:
-    """Captions via yt-dlp. Never passes browser cookies (see ADR 0001)."""
+    """Captions via yt-dlp. Browser cookies are used only when explicitly requested."""
 
-    def __init__(self) -> None:
-        self._yt_dlp = _import_extra("yt_dlp")
+    def __init__(
+        self,
+        *,
+        cookie_file: Path | None = None,
+        cookies_from_browser: str | None = None,
+    ) -> None:
+        self._yt_dlp = import_extra("yt_dlp")
+        self._cookies = cookie_options(cookie_file, cookies_from_browser)
 
-    def list_captions(self, video_id: str) -> VideoCaptions:
-        info = _object_map(
+    def resolve(self, target: str) -> ResolvedMedia:
+        info = self._info(target)
+        return ResolvedMedia(
+            video_id=_resolved_media_id(info, target), captions=_captions_from(info, target)
+        )
+
+    def list_captions(self, target: str) -> VideoCaptions:
+        return _captions_from(self._info(target), target)
+
+    def _info(self, target: str) -> dict[str, object]:
+        return _object_map(
             self._call(
-                video_id,
+                target,
                 lambda ydl: ydl.extract_info(
-                    _watch_url(video_id), download=False, process=False
+                    target_url(target), download=False, process=False
                 ),
             )
         )
-        tracks = (
-            *_tracks_from(info.get("subtitles"), source="captions"),
-            *_tracks_from(info.get("automatic_captions"), source="auto-captions"),
-        )
-        original = _original_language(info, tracks)
-        return VideoCaptions(original_language=original, tracks=tracks)
 
     def fetch_segments(
-        self, video_id: str, track: CaptionTrack
+        self, target: str, track: CaptionTrack
     ) -> tuple[Segment, ...]:
-        body = self._call(video_id, lambda ydl: ydl.urlopen(track.ref).read())
+        body = self._call(target, lambda ydl: ydl.urlopen(track.ref).read())
         try:
+            if track.format in {"vtt", "srt"}:
+                return segments_from_timed_text(body.decode("utf-8-sig"))
+            if track.format == "ttml":
+                return segments_from_ttml(body)
             payload = json.loads(body)
-        except ValueError as exc:
-            raise TranscriptError("YouTube returned unreadable Captions") from exc
+        except (ET.ParseError, UnicodeDecodeError, ValueError) as exc:
+            raise TranscriptError("yt-dlp returned unreadable subtitles") from exc
         return segments_from_json3(payload)
 
     def _call(self, video_id: str, action: Callable[[Any], Any]) -> Any:
-        return _with_yt_dlp(self._yt_dlp, video_id, {"skip_download": True}, action)
+        return with_yt_dlp(
+            self._yt_dlp, video_id, {"skip_download": True, **self._cookies}, action
+        )
+
+
+class LiveAudioInspector:
+    def __init__(self) -> None:
+        require_media_tools()
+
+    def duration(self, audio: Path) -> float:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(audio),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise TranscriptError("ffprobe could not read the audio duration")
+        value = _object_map(
+            _object_map(json.loads(result.stdout)).get("format")
+        ).get("duration")
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise TranscriptError("ffprobe returned an invalid audio duration")
+        try:
+            duration = float(value)
+        except ValueError as exc:
+            raise TranscriptError("ffprobe returned an invalid audio duration") from exc
+        if duration <= 0:
+            raise TranscriptError("ffprobe returned an invalid audio duration")
+        return duration
 
 
 class LiveAudioSource:
-    """A video's audio via yt-dlp. Never passes browser cookies (see ADR 0001)."""
+    """A video's audio via yt-dlp, with explicitly requested site authentication."""
 
-    def __init__(self) -> None:
-        self._yt_dlp = _import_extra("yt_dlp")
+    def __init__(
+        self,
+        *,
+        cookie_file: Path | None = None,
+        cookies_from_browser: str | None = None,
+    ) -> None:
+        self._yt_dlp: Any = None
+        self._cookies = cookie_options(cookie_file, cookies_from_browser)
 
-    def download(self, video_id: str, directory: Path) -> Path:
+    def download(self, target: str, directory: Path) -> Path:
+        local = Path(target).expanduser()
+        if local.is_file():
+            return local
+        if self._yt_dlp is None:
+            self._yt_dlp = import_extra("yt_dlp")
+
         def fetch(ydl: Any) -> str:
-            info = ydl.extract_info(_watch_url(video_id), download=True)
+            info = ydl.extract_info(target_url(target), download=True)
             return ydl.prepare_filename(info)
 
         options: dict[str, object] = {
             "format": "bestaudio/best",
             "outtmpl": str(directory / "%(id)s.%(ext)s"),
+            **self._cookies,
         }
-        return Path(_with_yt_dlp(self._yt_dlp, video_id, options, fetch))
+        return Path(with_yt_dlp(self._yt_dlp, target, options, fetch))
 
 
 class LiveSpeechRecognizer:
@@ -396,7 +601,7 @@ class LiveSpeechRecognizer:
 
     def __init__(self, stderr: TextIO) -> None:
         try:
-            self._whisper = _import_extra("mlx_whisper")
+            self._whisper = import_extra("mlx_whisper")
         except TranscriptsExtraMissingError:
             if (sys.platform, platform.machine()) != ("darwin", "arm64"):
                 raise TranscriptError(
@@ -497,7 +702,7 @@ def _original_language(
         (
             track.language
             for track in tracks
-            if track.source == "auto-captions" and not track.translated
+            if track.source in {"auto-captions", "auto-subtitles"} and not track.translated
         ),
         None,
     )
@@ -510,21 +715,25 @@ def _original_language(
 def _tracks_from(value: object, *, source: Source) -> tuple[CaptionTrack, ...]:
     tracks: dict[str, CaptionTrack] = {}
     for key, formats in _object_map(value).items():
-        url = next(
+        entries = tuple(map(_object_map, _object_list(formats)))
+        entry = next(
             (
-                entry.get("url")
-                for entry in map(_object_map, _object_list(formats))
-                if entry.get("ext") == _CAPTION_FORMAT
+                entry
+                for extension in _SUBTITLE_FORMATS
+                for entry in entries
+                if entry.get("ext") == extension and entry.get("url")
             ),
             None,
         )
-        if not isinstance(url, str) or not url:
+        if entry is None:
             continue
+        url = _as_str(entry.get("url"))
         track = CaptionTrack(
             language=key.removesuffix("-orig"),
             source=source,
             translated="tlang" in parse_qs(urlparse(url).query),
             ref=url,
+            format=_as_str(entry.get("ext")),
         )
         known = tracks.get(track.language)
         if known is None or (known.translated and not track.translated):
@@ -553,6 +762,81 @@ def segments_from_json3(payload: object) -> tuple[Segment, ...]:
             end = max(start, following)
         segments.append(Segment(start=start / 1000, end=end / 1000, text=text))
     return tuple(segments)
+
+
+def segments_from_ttml(payload: bytes) -> tuple[Segment, ...]:
+    root = ET.fromstring(payload)
+    segments: list[Segment] = []
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] != "p":
+            continue
+        begin = element.get("begin")
+        if begin is None:
+            continue
+        start = _subtitle_seconds(begin)
+        end_value = element.get("end")
+        duration = element.get("dur")
+        end = (
+            _subtitle_seconds(end_value)
+            if end_value is not None
+            else start + _subtitle_seconds(duration)
+            if duration is not None
+            else start
+        )
+        text = " ".join("".join(element.itertext()).split())
+        if text:
+            segments.append(Segment(start=start, end=end, text=text))
+    return tuple(segments)
+
+
+def _subtitle_seconds(value: str) -> float:
+    units = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    for suffix, multiplier in units.items():
+        if value.endswith(suffix):
+            return float(value[: -len(suffix)]) * multiplier
+    return _timestamp_seconds(value)
+
+
+_TIMED_LINE = re.compile(
+    r"(?P<start>(?:\d+:)?\d{2}:\d{2}[.,]\d{3})\s+-->\s+"
+    r"(?P<end>(?:\d+:)?\d{2}:\d{2}[.,]\d{3})"
+)
+
+
+def segments_from_timed_text(value: str) -> tuple[Segment, ...]:
+    lines = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    segments: list[Segment] = []
+    index = 0
+    while index < len(lines):
+        match = _TIMED_LINE.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+        index += 1
+        text_lines: list[str] = []
+        while index < len(lines) and lines[index].strip():
+            text_lines.append(lines[index])
+            index += 1
+        text = " ".join(
+            html.unescape(re.sub(r"<[^>]+>", "", line)).strip() for line in text_lines
+        ).strip()
+        if text:
+            segments.append(
+                Segment(
+                    start=_timestamp_seconds(match.group("start")),
+                    end=_timestamp_seconds(match.group("end")),
+                    text=text,
+                )
+            )
+    return tuple(segments)
+
+
+def _timestamp_seconds(value: str) -> float:
+    parts = value.replace(",", ".").split(":")
+    hours = int(parts[0]) if len(parts) == 3 else 0
+    minutes = int(parts[-2])
+    seconds = float(parts[-1])
+    return hours * 3600 + minutes * 60 + seconds
 
 
 def _object_map(value: object) -> dict[str, object]:

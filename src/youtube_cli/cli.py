@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -10,9 +11,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import urlparse
 
 from youtube_cli.cache import CollectionStatus, LibraryCache, SearchHit
 from youtube_cli.credentials import CredentialStore, KeychainCredentialStore, Tokens
+from youtube_cli.frames import FrameSource, FrameSheet, LiveFrameSource
 from youtube_cli.oauth import (
     ClientSecretError,
     LoginError,
@@ -23,20 +26,26 @@ from youtube_cli.oauth import (
 )
 from youtube_cli.transcripts import (
     DEFAULT_WHISPER_MODEL,
+    AudioInspector,
     AudioSource,
     CaptionSource,
+    LiveAudioInspector,
     LiveAudioSource,
     LiveCaptionSource,
     LiveSpeechRecognizer,
+    MediaSource,
+    MediaToolsMissingError,
     NoCaptionsError,
     SpeechRecognizer,
     Transcript,
     TranscriptError,
     TranscriptsExtraMissingError,
+    VideoCaptions,
     VideoRestrictedError,
     choose_track,
     generate_transcript,
     language_matches,
+    validate_cookie_file,
 )
 from youtube_cli.youtube import (
     LiveYouTubeClient,
@@ -173,6 +182,16 @@ class VideoTranscriptRequest:
     offline: bool
     limit: int
     generate: bool = False
+    cookies: str | None = None
+    cookies_from_browser: str | None = None
+
+
+@dataclass(frozen=True)
+class VideoFramesRequest:
+    target: str
+    at: tuple[float, ...]
+    cookies: str | None = None
+    cookies_from_browser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +222,7 @@ Request = (
     | SubsListRequest
     | VideoGetRequest
     | VideoTranscriptRequest
+    | VideoFramesRequest
     | SyncCollectionRequest
     | SearchRequest
 )
@@ -217,14 +237,36 @@ def main(argv: list[str] | None = None) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _Dependencies:
+    credentials: CredentialStore | None
+    youtube: YouTubeClient | None
+    captions: CaptionSource | None
+    media: MediaSource | None
+    frames: FrameSource | None
+    audio: AudioSource | None
+    recognizer: SpeechRecognizer | None
+    inspector: AudioInspector | None
+    cache_dir: Path | None
+    config_dir: Path | None
+    stdout: TextIO
+    stderr: TextIO
+    open_browser: Callable[[str], object] | None
+    exchange_code: Callable[..., Tokens] | None
+    refresh_tokens: Callable[[Tokens], Tokens] | None
+
+
 def run(
     argv: list[str],
     *,
     credentials: CredentialStore | None = None,
     youtube: YouTubeClient | None = None,
     captions: CaptionSource | None = None,
+    media: MediaSource | None = None,
+    frames: FrameSource | None = None,
     audio: AudioSource | None = None,
     recognizer: SpeechRecognizer | None = None,
+    inspector: AudioInspector | None = None,
     cache_dir: Path | None = None,
     config_dir: Path | None = None,
     stdout: TextIO | None = None,
@@ -234,73 +276,29 @@ def run(
     refresh_tokens: Callable[[Tokens], Tokens] | None = None,
 ) -> int:
     out = stdout or sys.stdout
+    dependencies = _Dependencies(
+        credentials=credentials,
+        youtube=youtube,
+        captions=captions,
+        media=media,
+        frames=frames,
+        audio=audio,
+        recognizer=recognizer,
+        inspector=inspector,
+        cache_dir=cache_dir,
+        config_dir=config_dir,
+        stdout=out,
+        stderr=stderr or sys.stderr,
+        open_browser=open_browser,
+        exchange_code=exchange_code,
+        refresh_tokens=refresh_tokens,
+    )
     try:
         request = _parse(argv)
-        if isinstance(request, AuthLoginRequest):
-            return _auth_login(
-                credentials=credentials,
-                config_dir=config_dir,
-                stdout=out,
-                open_browser=open_browser,
-                exchange_code=exchange_code,
-            )
-        if isinstance(request, AuthLogoutRequest):
-            return _auth_logout(
-                request,
-                credentials=credentials,
-                cache_dir=cache_dir,
-                stdout=out,
-            )
-        if isinstance(request, AuthStatusRequest):
-            return _auth_status(
-                request,
-                credentials=credentials,
-                youtube=youtube,
-                config_dir=config_dir,
-                refresh_tokens=refresh_tokens,
-                stdout=out,
-            )
-        if isinstance(request, CacheStatusRequest):
-            return _cache_status(request, cache_dir=cache_dir, stdout=out)
-        if isinstance(request, CacheClearRequest):
-            return _cache_clear(cache_dir=cache_dir, stdout=out)
-        if isinstance(request, SearchRequest):
-            return _search(request, cache_dir=cache_dir, stdout=out)
-        if isinstance(request, VideoTranscriptRequest):
-            return _video_transcript(
-                request,
-                captions=captions,
-                audio=audio,
-                recognizer=recognizer,
-                cache=_open_cache(cache_dir),
-                stdout=out,
-                stderr=stderr or sys.stderr,
-            )
-        tokens = _require_tokens(
-            credentials,
-            config_dir=config_dir,
-            refresh_tokens=refresh_tokens,
-        )
-        client = youtube if youtube is not None else LiveYouTubeClient(tokens.access_token)
-        cache = _open_cache(cache_dir)
-        if isinstance(request, PlaylistShowRequest):
-            return _playlist_show(request, youtube=client, cache=cache, stdout=out)
-        if isinstance(request, PlaylistItemsRequest):
-            return _playlist_items(request, youtube=client, cache=cache, stdout=out)
-        if isinstance(request, LikesListRequest):
-            return _likes_list(request, youtube=client, cache=cache, stdout=out)
-        if isinstance(request, SubsListRequest):
-            return _subs_list(request, youtube=client, cache=cache, stdout=out)
-        if isinstance(request, VideoGetRequest):
-            return _video_get(request, youtube=client, cache=cache, stdout=out)
-        if isinstance(request, SyncCollectionRequest):
-            return _sync_collection(request, youtube=client, cache=cache, stdout=out)
-        return _playlists_list(
-            request,
-            youtube=client,
-            cache=cache,
-            stdout=out,
-        )
+        early = _dispatch_without_library(request, dependencies=dependencies)
+        if early is not None:
+            return early
+        return _dispatch_library(request, dependencies=dependencies)
     except UsageError as exc:
         _write_error(out, code="usage", message=exc.message)
         return 2
@@ -334,12 +332,103 @@ def run(
     except VideoRestrictedError as exc:
         _write_error(out, code="video_restricted", message=str(exc))
         return 9
+    except MediaToolsMissingError as exc:
+        _write_error(out, code="media_tools_missing", message=str(exc))
+        return 10
     except (YouTubeApiError, TranscriptError) as exc:
         _write_error(out, code="error", message=str(exc))
         return 1
     except (ClientSecretError, LoginError, CliError) as exc:
         _write_error(out, code="error", message=exc.message)
         return 1
+
+
+def _dispatch_without_library(
+    request: Request, *, dependencies: _Dependencies
+) -> int | None:
+    deps = dependencies
+    if isinstance(request, AuthLoginRequest):
+        return _auth_login(
+            credentials=deps.credentials,
+            config_dir=deps.config_dir,
+            stdout=deps.stdout,
+            open_browser=deps.open_browser,
+            exchange_code=deps.exchange_code,
+        )
+    if isinstance(request, AuthLogoutRequest):
+        return _auth_logout(
+            request,
+            credentials=deps.credentials,
+            cache_dir=deps.cache_dir,
+            stdout=deps.stdout,
+        )
+    if isinstance(request, AuthStatusRequest):
+        return _auth_status(
+            request,
+            credentials=deps.credentials,
+            youtube=deps.youtube,
+            config_dir=deps.config_dir,
+            refresh_tokens=deps.refresh_tokens,
+            stdout=deps.stdout,
+        )
+    if isinstance(request, CacheStatusRequest):
+        return _cache_status(request, cache_dir=deps.cache_dir, stdout=deps.stdout)
+    if isinstance(request, CacheClearRequest):
+        return _cache_clear(cache_dir=deps.cache_dir, stdout=deps.stdout)
+    if isinstance(request, SearchRequest):
+        return _search(request, cache_dir=deps.cache_dir, stdout=deps.stdout)
+    if isinstance(request, VideoTranscriptRequest):
+        return _video_transcript(
+            request,
+            captions=deps.captions,
+            media=deps.media,
+            audio=deps.audio,
+            recognizer=deps.recognizer,
+            inspector=deps.inspector,
+            cache=_open_cache(deps.cache_dir),
+            stdout=deps.stdout,
+            stderr=deps.stderr,
+        )
+    if isinstance(request, VideoFramesRequest):
+        return _video_frames(
+            request,
+            media=deps.media,
+            frames=deps.frames,
+            cache=_open_cache(deps.cache_dir),
+            cache_dir=_resolve_cache_dir(deps.cache_dir),
+            stdout=deps.stdout,
+        )
+    return None
+
+
+def _dispatch_library(request: Request, *, dependencies: _Dependencies) -> int:
+    deps = dependencies
+    tokens = _require_tokens(
+        deps.credentials,
+        config_dir=deps.config_dir,
+        refresh_tokens=deps.refresh_tokens,
+    )
+    client = (
+        deps.youtube
+        if deps.youtube is not None
+        else LiveYouTubeClient(tokens.access_token)
+    )
+    cache = _open_cache(deps.cache_dir)
+    if isinstance(request, PlaylistShowRequest):
+        return _playlist_show(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, PlaylistItemsRequest):
+        return _playlist_items(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, LikesListRequest):
+        return _likes_list(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, SubsListRequest):
+        return _subs_list(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, VideoGetRequest):
+        return _video_get(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, SyncCollectionRequest):
+        return _sync_collection(request, youtube=client, cache=cache, stdout=deps.stdout)
+    if isinstance(request, PlaylistsListRequest):
+        return _playlists_list(request, youtube=client, cache=cache, stdout=deps.stdout)
+    raise AssertionError(f"unhandled request: {request}")
 
 
 def _parse(argv: list[str]) -> Request:
@@ -359,12 +448,21 @@ def _parse(argv: list[str]) -> Request:
     if args.type is not None and args.noun != "search":
         raise UsageError("--type is only valid with search")
     transcript = args.noun == "video" and args.verb == "transcript"
+    frames = args.noun == "video" and args.verb == "frames"
     if args.text and not transcript:
         raise UsageError("--text is only valid with video transcript")
     if args.lang is not None and not transcript:
         raise UsageError("--lang is only valid with video transcript")
     if args.generate and not transcript:
         raise UsageError("--generate is only valid with video transcript")
+    if (args.cookies or args.cookies_from_browser) and not (transcript or frames):
+        raise UsageError("site cookies are only valid with video transcript or frames")
+    if args.at and not frames:
+        raise UsageError("--at is only valid with video frames")
+    if any(time < 0 for time in args.at):
+        raise UsageError("--at must be non-negative")
+    if args.cookies and args.cookies_from_browser:
+        raise UsageError("--cookies and --cookies-from-browser cannot be combined")
     if args.noun == "auth" and args.verb == "status":
         return AuthStatusRequest(table=args.table)
     if args.noun == "auth" and args.verb == "logout":
@@ -451,13 +549,24 @@ def _parse(argv: list[str]) -> Request:
             offline=args.offline,
             limit=args.limit,
         )
+    if frames:
+        if not args.target:
+            raise UsageError("video frames requires a video id, media url or local file")
+        if args.offline or args.fresh:
+            raise UsageError("video frames cannot be used with --offline or --fresh")
+        return VideoFramesRequest(
+            target=args.target,
+            at=tuple(args.at),
+            cookies=args.cookies,
+            cookies_from_browser=args.cookies_from_browser,
+        )
     if transcript:
         if not args.target:
-            raise UsageError("video transcript requires a video id or url")
+            raise UsageError("video transcript requires a video id, media url or local file")
         if args.table and args.text:
             raise UsageError("--table and --text cannot be combined")
         return VideoTranscriptRequest(
-            video_id=_video_id(args.target),
+            video_id=args.target,
             language=args.lang,
             table=args.table,
             text=args.text,
@@ -465,6 +574,8 @@ def _parse(argv: list[str]) -> Request:
             offline=args.offline,
             limit=args.limit,
             generate=args.generate,
+            cookies=args.cookies,
+            cookies_from_browser=args.cookies_from_browser,
         )
     if args.noun == "sync" and args.offline:
         raise UsageError("sync cannot be used with --offline")
@@ -491,6 +602,86 @@ def _parse(argv: list[str]) -> Request:
     raise UsageError(f"unknown command: {' '.join(argv)}")
 
 
+def _media_file_id(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as media:
+        for chunk in iter(lambda: media.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _live_caption_source(
+    request: VideoTranscriptRequest | VideoFramesRequest,
+) -> LiveCaptionSource:
+    return LiveCaptionSource(
+        cookie_file=Path(request.cookies).expanduser() if request.cookies else None,
+        cookies_from_browser=request.cookies_from_browser,
+    )
+
+
+def _live_audio_source(request: VideoTranscriptRequest) -> LiveAudioSource:
+    return LiveAudioSource(
+        cookie_file=Path(request.cookies).expanduser() if request.cookies else None,
+        cookies_from_browser=request.cookies_from_browser,
+    )
+
+
+def _live_frame_source(request: VideoFramesRequest) -> LiveFrameSource:
+    return LiveFrameSource(
+        cookie_file=Path(request.cookies).expanduser() if request.cookies else None,
+        cookies_from_browser=request.cookies_from_browser,
+    )
+
+
+@dataclass(frozen=True)
+class _MediaTarget:
+    media_id: str
+    captions: VideoCaptions | None = None
+    caption_source: CaptionSource | None = None
+
+
+def _resolve_media_target(
+    target: str,
+    *,
+    request: VideoTranscriptRequest | VideoFramesRequest,
+    media: MediaSource | None,
+    cache: LibraryCache,
+) -> _MediaTarget:
+    local_path = Path(target).expanduser()
+    if local_path.is_file():
+        return _MediaTarget(
+            media_id=_media_file_id(local_path),
+            captions=VideoCaptions(original_language=None, tracks=()),
+        )
+    video_id = parse_video_id(target)
+    if video_id is not None:
+        return _MediaTarget(media_id=video_id)
+    parsed = urlparse(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise UsageError(f"not a video id, media url or local file: {target}")
+    if _is_youtube_url(parsed.netloc) and parsed.path.rstrip("/") == "/playlist":
+        raise UsageError(f"not a YouTube video url: {target}")
+    fresh = isinstance(request, VideoTranscriptRequest) and request.fresh
+    known_id = None if fresh else cache.transcript_media_id(target)
+    if known_id is not None:
+        return _MediaTarget(media_id=known_id, caption_source=media)
+    if isinstance(request, VideoTranscriptRequest) and request.offline:
+        raise OfflineMissError("transcript is not in the cache; run without --offline")
+    source = media if media is not None else _live_caption_source(request)
+    resolved = source.resolve(target)
+    cache.remember_transcript_target(target, resolved.video_id)
+    return _MediaTarget(
+        media_id=resolved.video_id,
+        captions=resolved.captions,
+        caption_source=source,
+    )
+
+
+def _is_youtube_url(host: str) -> bool:
+    host = host.lower().split(":", 1)[0]
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
 def _video_id(target: str) -> str:
     video_id = parse_video_id(target)
     if video_id is None:
@@ -513,6 +704,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--lang")
     parser.add_argument("--text", action="store_true")
     parser.add_argument("--generate", action="store_true")
+    parser.add_argument("--cookies")
+    parser.add_argument("--cookies-from-browser")
+    parser.add_argument("--at", action="append", type=float, default=[])
 
     def error(message: str) -> None:
         raise UsageError(message)
@@ -1246,20 +1440,73 @@ def _video_get(
     return 0
 
 
+def _video_frames(
+    request: VideoFramesRequest,
+    *,
+    media: MediaSource | None,
+    frames: FrameSource | None,
+    cache: LibraryCache,
+    cache_dir: Path,
+    stdout: TextIO,
+) -> int:
+    if request.cookies:
+        validate_cookie_file(Path(request.cookies))
+    if frames is None:
+        frames = _live_frame_source(request)
+    target = _resolve_media_target(
+        request.target, request=request, media=media, cache=cache
+    )
+    sheet = frames.create(
+        request.target, media_id=target.media_id, at=request.at, cache_dir=cache_dir
+    )
+    _emit_frames(stdout, sheet=sheet)
+    return 0
+
+
+def _emit_frames(out: TextIO, *, sheet: FrameSheet) -> None:
+    json.dump(
+        {
+            "ok": True,
+            "data": {
+                "path": str(sheet.path),
+                "duration": sheet.duration,
+                "times": list(sheet.times),
+            },
+            "meta": {
+                "from_cache": False,
+                "fetched_at": _now_iso(),
+                "truncated": False,
+                "limit": DEFAULT_LIMIT,
+            },
+        },
+        out,
+    )
+    out.write("\n")
+
+
 def _video_transcript(
     request: VideoTranscriptRequest,
     *,
     captions: CaptionSource | None,
+    media: MediaSource | None,
     audio: AudioSource | None,
     recognizer: SpeechRecognizer | None,
+    inspector: AudioInspector | None,
     cache: LibraryCache,
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
+    if request.cookies:
+        validate_cookie_file(Path(request.cookies))
+    target = _resolve_media_target(
+        request.video_id, request=request, media=media, cache=cache
+    )
+    video_id = target.media_id
+    listing = target.captions
+    if target.caption_source is not None:
+        captions = target.caption_source
     cached = (
-        None
-        if request.fresh
-        else cache.load_transcript(request.video_id, language=request.language)
+        None if request.fresh else cache.load_transcript(video_id, language=request.language)
     )
     if request.generate and cached is not None and cached.transcript.source != "generated":
         cached = None
@@ -1272,18 +1519,28 @@ def _video_transcript(
         fetched_at = _now_iso()
         transcript, spoken = None, None
         if not request.generate:
-            transcript, spoken = _captions_transcript(request, captions=captions)
+            transcript, spoken = _captions_transcript(
+                request,
+                video_id=video_id,
+                captions=captions,
+                listing=listing,
+            )
         original = request.language is None or (
             spoken is not None and language_matches(spoken, request.language)
         )
         if transcript is None:
             transcript = _generated_transcript(
-                request, audio=audio, recognizer=recognizer, cache=cache, stderr=stderr
+                request,
+                video_id=video_id,
+                audio=audio,
+                recognizer=recognizer,
+                inspector=inspector,
+                cache=cache,
+                stderr=stderr,
             )
             # An explicit language of unknown standing never displaces the original.
             original = original or (
-                spoken is None
-                and cache.load_transcript(request.video_id, language=None) is None
+                spoken is None and cache.load_transcript(video_id, language=None) is None
             )
         cache.upsert_transcript(transcript, original=original, fetched_at=fetched_at)
     _emit_transcript(
@@ -1302,14 +1559,23 @@ def _video_transcript(
 
 
 def _captions_transcript(
-    request: VideoTranscriptRequest, *, captions: CaptionSource | None
+    request: VideoTranscriptRequest,
+    *,
+    video_id: str,
+    captions: CaptionSource | None,
+    listing: VideoCaptions | None,
 ) -> tuple[Transcript | None, str | None]:
     """The Transcript taken from Captions, and the video's original language.
 
     No Transcript means Speech Recognition should produce it instead.
     """
-    source = captions if captions is not None else LiveCaptionSource()
-    listing = source.list_captions(request.video_id)
+    source = captions
+    caption_target = (
+        video_id if parse_video_id(request.video_id) is not None else request.video_id
+    )
+    if listing is None:
+        source = source if source is not None else _live_caption_source(request)
+        listing = source.list_captions(caption_target)
     spoken = listing.original_language
     try:
         track = choose_track(listing, language=request.language)
@@ -1322,12 +1588,14 @@ def _captions_transcript(
         ):
             raise
         return None, spoken
+    if source is None:
+        source = _live_caption_source(request)
     return (
         Transcript(
-            video_id=request.video_id,
+            video_id=video_id,
             language=track.language,
             source=track.source,
-            segments=source.fetch_segments(request.video_id, track),
+            segments=source.fetch_segments(caption_target, track),
         ),
         spoken,
     )
@@ -1336,22 +1604,27 @@ def _captions_transcript(
 def _generated_transcript(
     request: VideoTranscriptRequest,
     *,
+    video_id: str,
     audio: AudioSource | None,
     recognizer: SpeechRecognizer | None,
+    inspector: AudioInspector | None,
     cache: LibraryCache,
     stderr: TextIO,
 ) -> Transcript:
+    inspector = inspector if inspector is not None else LiveAudioInspector()
     transcript = generate_transcript(
-        request.video_id,
+        video_id,
+        target=request.video_id,
         language=request.language,
         model=os.environ.get("YOUTUBE_WHISPER_MODEL") or DEFAULT_WHISPER_MODEL,
-        audio=audio if audio is not None else LiveAudioSource(),
+        audio=audio if audio is not None else _live_audio_source(request),
         recognizer=recognizer
         if recognizer is not None
         else LiveSpeechRecognizer(stderr),
+        inspector=inspector,
         progress=lambda message: print(message, file=stderr, flush=True),
     )
-    replaced = cache.load_transcript(request.video_id, language=transcript.language)
+    replaced = cache.load_transcript(video_id, language=transcript.language)
     if replaced is None:
         return transcript
     # One Transcript per language: take the place of the cached one.
@@ -1382,6 +1655,7 @@ def _emit_transcript(
                 "video_id": transcript.video_id,
                 "language": transcript.language,
                 "source": transcript.source,
+                **({"uncertain": True} if transcript.uncertain else {}),
                 "segments": [
                     {"start": segment.start, "end": segment.end, "text": segment.text}
                     for segment in transcript.segments
