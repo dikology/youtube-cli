@@ -119,7 +119,7 @@ class LiveFrameSource:
                 candidate = Path(sheet_directory) / "sheet.png"
                 self._render(media, candidate, times)
                 if not candidate.is_file():
-                    raise TranscriptError("ffmpeg did not create the frame contact sheet")
+                    raise TranscriptError("ffmpeg did not create the Frame Sheet")
                 candidate.replace(final)
         return FrameSheet(path=final, duration=duration, times=times)
 
@@ -212,7 +212,7 @@ class LiveFrameSource:
         if result.returncode != 0:
             detail = result.stderr.strip()
             raise TranscriptError(
-                f"ffmpeg could not create the frame contact sheet: {detail}"
+                f"ffmpeg could not create the Frame Sheet: {detail}"
             )
 
 

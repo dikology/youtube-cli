@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ _SOURCE_PREFERENCE: tuple[Source, ...] = (
     "auto-subtitles",
 )
 _CAPTION_FORMAT = "json3"
-_SUBTITLE_FORMATS = ("json3", "vtt", "srt")
+_SUBTITLE_FORMATS = ("json3", "vtt", "ttml", "srt")
 # yt-dlp's language_preference for the original audio track; its "default"
 # track ranks lower and may be a dub picked for the viewer's locale.
 _ORIGINAL_AUDIO = 10
@@ -185,14 +186,14 @@ def generate_transcript(
     model: str,
     audio: AudioSource,
     recognizer: SpeechRecognizer,
-    inspector: AudioInspector | None = None,
-    target: str | None = None,
+    inspector: AudioInspector,
+    target: str,
     progress: Callable[[str], None],
 ) -> Transcript:
     """Speech Recognition over the video's audio, which is deleted afterwards."""
     with tempfile.TemporaryDirectory(prefix="youtube-cli-") as directory:
         progress(f"downloading audio for {video_id}")
-        path = audio.download(target or video_id, Path(directory))
+        path = audio.download(target, Path(directory))
         spoken = (
             _engine_language(language)
             if language is not None
@@ -205,12 +206,11 @@ def generate_transcript(
             language=spoken,
             prompt=CHINESE_PROMPT if spoken == "zh" else None,
         )
-        if inspector is not None:
-            duration = inspector.duration(path)
-            if any(segment.end > duration for segment in segments):
-                raise TranscriptError(
-                    "Speech Recognition returned a segment beyond the audio duration"
-                )
+        duration = inspector.duration(path)
+        if any(segment.end > duration for segment in segments):
+            raise TranscriptError(
+                "Speech Recognition returned a segment beyond the audio duration"
+            )
     return Transcript(
         video_id=video_id,
         language=language or spoken,
@@ -424,7 +424,14 @@ def target_url(target: str) -> str:
 
 
 def _captions_from(info: dict[str, object], target: str) -> VideoCaptions:
-    youtube = parse_video_id(target) is not None
+    parsed = urlparse(target)
+    host = (parsed.hostname or "").lower()
+    youtube = (
+        parse_video_id(target) is not None
+        or host == "youtu.be"
+        or host == "youtube.com"
+        or host.endswith(".youtube.com")
+    )
     tracks = (
         *_tracks_from(info.get("subtitles"), source="captions" if youtube else "subtitles"),
         *_tracks_from(
@@ -509,8 +516,10 @@ class LiveCaptionSource:
         try:
             if track.format in {"vtt", "srt"}:
                 return segments_from_timed_text(body.decode("utf-8-sig"))
+            if track.format == "ttml":
+                return segments_from_ttml(body)
             payload = json.loads(body)
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (ET.ParseError, UnicodeDecodeError, ValueError) as exc:
             raise TranscriptError("yt-dlp returned unreadable subtitles") from exc
         return segments_from_json3(payload)
 
@@ -753,6 +762,39 @@ def segments_from_json3(payload: object) -> tuple[Segment, ...]:
             end = max(start, following)
         segments.append(Segment(start=start / 1000, end=end / 1000, text=text))
     return tuple(segments)
+
+
+def segments_from_ttml(payload: bytes) -> tuple[Segment, ...]:
+    root = ET.fromstring(payload)
+    segments: list[Segment] = []
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] != "p":
+            continue
+        begin = element.get("begin")
+        if begin is None:
+            continue
+        start = _subtitle_seconds(begin)
+        end_value = element.get("end")
+        duration = element.get("dur")
+        end = (
+            _subtitle_seconds(end_value)
+            if end_value is not None
+            else start + _subtitle_seconds(duration)
+            if duration is not None
+            else start
+        )
+        text = " ".join("".join(element.itertext()).split())
+        if text:
+            segments.append(Segment(start=start, end=end, text=text))
+    return tuple(segments)
+
+
+def _subtitle_seconds(value: str) -> float:
+    units = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    for suffix, multiplier in units.items():
+        if value.endswith(suffix):
+            return float(value[: -len(suffix)]) * multiplier
+    return _timestamp_seconds(value)
 
 
 _TIMED_LINE = re.compile(

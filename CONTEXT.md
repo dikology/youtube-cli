@@ -25,8 +25,8 @@ Where a Transcript came from: `captions` when taken from uploader-written Captio
 _Avoid_: Origin, provider
 
 **Media Identity**:
-The stable cache identity of media: a YouTube video ID, another site's extractor and media ID resolved by `yt-dlp`, or a SHA-256 content hash for a local file. Different URLs that resolve to the same media share a Media Identity.
-_Avoid_: Filename, cache key, video ID (for non-YouTube media)
+The stable cache identity of media: a YouTube video ID, another site's extractor and media ID resolved by `yt-dlp`, a canonical-URL hash when an extractor has no media ID, or a SHA-256 content hash for a local file. Different URLs that resolve to the same media share a Media Identity. The legacy `video_id` field in Transcript JSON and the cache schema holds this identity for compatibility.
+_Avoid_: Filename, cache key
 
 **Frame Sheet**:
 One PNG containing video frames sampled evenly across the media's duration, with any explicitly requested times added and a timestamp label on every cell.

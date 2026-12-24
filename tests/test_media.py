@@ -89,6 +89,27 @@ def test_local_media_is_transcribed_without_caption_lookup_or_network(
     assert audio.downloads == [str(media_path)]
 
 
+def test_extensionless_relative_local_file_is_not_a_youtube_id(
+    invoke, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("clip").write_bytes(b"local media")
+    captions = InMemoryCaptionSource()
+    audio = InMemoryAudioSource()
+
+    result = invoke(
+        ["video", "transcript", "clip"],
+        captions=captions,
+        audio=audio,
+        recognizer=InMemorySpeechRecognizer(segments=HELLO),
+    )
+
+    assert result.exit_code == 0
+    assert result.json()["data"]["video_id"].startswith("sha256:")
+    assert captions.list_calls == []
+    assert audio.downloads == ["clip"]
+
+
 def test_recognition_beyond_audio_duration_is_rejected(invoke) -> None:
     recognizer = InMemorySpeechRecognizer(language="en", segments=HELLO)
 
@@ -198,6 +219,55 @@ def test_cookie_file_must_have_owner_only_permissions(
     assert media.resolutions == []
 
 
+def test_youtube_shorts_url_is_resolved_by_yt_dlp(invoke) -> None:
+    shorts = "https://www.youtube.com/shorts/dQw4w9WgXcQ"
+    media = InMemoryMediaSource(
+        {
+            shorts: (
+                "youtube:dQw4w9WgXcQ",
+                FakeVideo(
+                    original_language="en",
+                    tracks=(FakeTrack("en", "captions", HELLO),),
+                ),
+            )
+        }
+    )
+
+    result = invoke(["video", "transcript", shorts], media=media)
+
+    assert result.exit_code == 0
+    assert result.json()["data"]["video_id"] == "youtube:dQw4w9WgXcQ"
+    assert result.json()["data"]["source"] == "captions"
+
+
+def test_cached_remote_media_can_fetch_another_language(invoke) -> None:
+    media = InMemoryMediaSource(
+        {
+            URL: (
+                "instagram:abc123",
+                FakeVideo(
+                    original_language="en",
+                    tracks=(
+                        FakeTrack("en", "subtitles", HELLO),
+                        FakeTrack(
+                            "fr",
+                            "subtitles",
+                            (Segment(start=0.0, end=2.5, text="Bonjour."),),
+                        ),
+                    ),
+                ),
+            )
+        }
+    )
+    invoke(["video", "transcript", URL], media=media)
+
+    result = invoke(["video", "transcript", URL, "--lang", "fr"], media=media)
+
+    assert result.exit_code == 0
+    assert result.json()["data"]["language"] == "fr"
+    assert result.json()["data"]["segments"][0]["text"] == "Bonjour."
+
+
 def test_non_youtube_generation_is_cached_by_resolved_media(invoke) -> None:
     media = _media_source(URL)
     audio = InMemoryAudioSource()
@@ -288,5 +358,50 @@ def test_live_source_reads_site_webvtt_subtitles(monkeypatch) -> None:
     assert track.source == "subtitles"
     assert source.fetch_segments(URL, track) == (
         Segment(start=0.0, end=2.5, text="Hello from a site."),
+        Segment(start=2.5, end=4.0, text="Second line."),
+    )
+
+
+def test_live_source_reads_site_ttml_subtitles(monkeypatch) -> None:
+    ttml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+      <p begin="00:00:00.000" end="00:00:02.500">Hello <span>TTML</span>.</p>
+      <p begin="00:00:02.500" dur="1.500s">Second line.</p>
+    </div></body></tt>"""
+
+    class _Response:
+        def read(self) -> bytes:
+            return ttml
+
+    class _Downloader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def extract_info(self, url: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "id": "abc123",
+                "extractor": "example",
+                "subtitles": {
+                    "en": [{"ext": "ttml", "url": "https://example.com/subtitles.ttml"}]
+                },
+            }
+
+        def urlopen(self, url: str) -> _Response:
+            return _Response()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "yt_dlp",
+        types.SimpleNamespace(YoutubeDL=lambda options: _Downloader()),
+    )
+    source = LiveCaptionSource()
+    resolved = source.resolve(URL)
+    (track,) = resolved.captions.tracks
+
+    assert source.fetch_segments(URL, track) == (
+        Segment(start=0.0, end=2.5, text="Hello TTML."),
         Segment(start=2.5, end=4.0, text="Second line."),
     )

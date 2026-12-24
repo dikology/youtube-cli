@@ -2,7 +2,7 @@
 
 The YouTube Data API cannot return a video's audio, nor Captions for videos the user does not own, so Transcripts are impossible on the official API alone. We accept `yt-dlp` for this, knowing it is outside YouTube's terms and breaks when YouTube changes, but confine it to the transcript and frame-sheet commands and ship it as an optional extra: every library command stays on the official API with the `youtube.readonly` scope, and a broken downloader can never take the rest of the CLI down with it.
 
-The same download and recognition chain also handles other `yt-dlp` hosts and local media files. Broadening hosts does not broaden the trust boundary: site-specific extraction remains inside `yt-dlp`, no per-site scraper enters the CLI, and the official API library commands remain independent. Remote media is identified by its resolved extractor and media ID for caching; local media uses a content hash.
+The same download and recognition chain also handles other `yt-dlp` hosts and local media files. Broadening hosts does not broaden the trust boundary: site-specific extraction remains inside `yt-dlp`, no per-site scraper enters the CLI, and the official API library commands remain independent. Remote media is identified by its resolved extractor and media ID, or a canonical-URL hash when an extractor has no media ID; local media uses a content hash. The existing `video_id` JSON and cache field names retain these Media Identities for compatibility.
 
 ## Considered Options
 

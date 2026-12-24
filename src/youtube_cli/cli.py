@@ -633,6 +633,50 @@ def _live_frame_source(request: VideoFramesRequest) -> LiveFrameSource:
     )
 
 
+@dataclass(frozen=True)
+class _MediaTarget:
+    media_id: str
+    captions: VideoCaptions | None = None
+    caption_source: CaptionSource | None = None
+
+
+def _resolve_media_target(
+    target: str,
+    *,
+    request: VideoTranscriptRequest | VideoFramesRequest,
+    media: MediaSource | None,
+    cache: LibraryCache,
+) -> _MediaTarget:
+    local_path = Path(target).expanduser()
+    if local_path.is_file():
+        return _MediaTarget(
+            media_id=_media_file_id(local_path),
+            captions=VideoCaptions(original_language=None, tracks=()),
+        )
+    video_id = parse_video_id(target)
+    if video_id is not None:
+        return _MediaTarget(media_id=video_id)
+    parsed = urlparse(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise UsageError(f"not a video id, media url or local file: {target}")
+    if _is_youtube_url(parsed.netloc) and parsed.path.rstrip("/") == "/playlist":
+        raise UsageError(f"not a YouTube video url: {target}")
+    fresh = isinstance(request, VideoTranscriptRequest) and request.fresh
+    known_id = None if fresh else cache.transcript_media_id(target)
+    if known_id is not None:
+        return _MediaTarget(media_id=known_id, caption_source=media)
+    if isinstance(request, VideoTranscriptRequest) and request.offline:
+        raise OfflineMissError("transcript is not in the cache; run without --offline")
+    source = media if media is not None else _live_caption_source(request)
+    resolved = source.resolve(target)
+    cache.remember_transcript_target(target, resolved.video_id)
+    return _MediaTarget(
+        media_id=resolved.video_id,
+        captions=resolved.captions,
+        caption_source=source,
+    )
+
+
 def _is_youtube_url(host: str) -> bool:
     host = host.lower().split(":", 1)[0]
     return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
@@ -1409,24 +1453,11 @@ def _video_frames(
         validate_cookie_file(Path(request.cookies))
     if frames is None:
         frames = _live_frame_source(request)
-    video_id = parse_video_id(request.target)
-    if video_id is None and Path(request.target).expanduser().is_file():
-        video_id = _media_file_id(Path(request.target).expanduser())
-    if video_id is None:
-        parsed = urlparse(request.target)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise UsageError(f"not a video id, media url or local file: {request.target}")
-        if _is_youtube_url(parsed.netloc):
-            raise UsageError(f"not a YouTube video url: {request.target}")
-        known_id = cache.transcript_media_id(request.target)
-        if known_id is not None:
-            video_id = known_id
-        else:
-            source = media if media is not None else _live_caption_source(request)
-            video_id = source.resolve(request.target).video_id
-            cache.remember_transcript_target(request.target, video_id)
+    target = _resolve_media_target(
+        request.target, request=request, media=media, cache=cache
+    )
     sheet = frames.create(
-        request.target, media_id=video_id, at=request.at, cache_dir=cache_dir
+        request.target, media_id=target.media_id, at=request.at, cache_dir=cache_dir
     )
     _emit_frames(stdout, sheet=sheet)
     return 0
@@ -1467,31 +1498,13 @@ def _video_transcript(
 ) -> int:
     if request.cookies:
         validate_cookie_file(Path(request.cookies))
-    video_id = parse_video_id(request.video_id)
-    listing = None
-    if video_id is None:
-        local_path = Path(request.video_id).expanduser()
-        if local_path.is_file():
-            video_id = _media_file_id(local_path)
-            listing = VideoCaptions(original_language=None, tracks=())
-    if video_id is None:
-        parsed = urlparse(request.video_id)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise UsageError(f"not a video id, media url or local file: {request.video_id}")
-        if _is_youtube_url(parsed.netloc):
-            raise UsageError(f"not a YouTube video url: {request.video_id}")
-        known_id = None if request.fresh else cache.transcript_media_id(request.video_id)
-        if known_id is not None:
-            video_id = known_id
-        elif request.offline:
-            raise OfflineMissError("transcript is not in the cache; run without --offline")
-        else:
-            source = media if media is not None else _live_caption_source(request)
-            resolved = source.resolve(request.video_id)
-            video_id = resolved.video_id
-            listing = resolved.captions
-            captions = source
-            cache.remember_transcript_target(request.video_id, video_id)
+    target = _resolve_media_target(
+        request.video_id, request=request, media=media, cache=cache
+    )
+    video_id = target.media_id
+    listing = target.captions
+    if target.caption_source is not None:
+        captions = target.caption_source
     cached = (
         None if request.fresh else cache.load_transcript(video_id, language=request.language)
     )
@@ -1557,9 +1570,12 @@ def _captions_transcript(
     No Transcript means Speech Recognition should produce it instead.
     """
     source = captions
+    caption_target = (
+        video_id if parse_video_id(request.video_id) is not None else request.video_id
+    )
     if listing is None:
         source = source if source is not None else _live_caption_source(request)
-        listing = source.list_captions(video_id)
+        listing = source.list_captions(caption_target)
     spoken = listing.original_language
     try:
         track = choose_track(listing, language=request.language)
@@ -1579,10 +1595,7 @@ def _captions_transcript(
             video_id=video_id,
             language=track.language,
             source=track.source,
-            segments=source.fetch_segments(
-                request.video_id if parse_video_id(request.video_id) is None else video_id,
-                track,
-            ),
+            segments=source.fetch_segments(caption_target, track),
         ),
         spoken,
     )

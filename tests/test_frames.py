@@ -59,7 +59,7 @@ def test_frames_writes_a_png_and_reports_duration_and_sampled_times(invoke) -> N
     assert frames.calls == [(URL, "instagram:abc123", (3.5,))]
 
 
-def test_live_frames_probes_duration_and_builds_a_labelled_contact_sheet(
+def test_live_frames_probes_duration_and_builds_a_labelled_frame_sheet(
     monkeypatch, tmp_path: Path
 ) -> None:
     media = tmp_path / "clip.mp4"

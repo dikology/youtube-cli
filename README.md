@@ -129,7 +129,7 @@ Without the extra the command exits with `transcripts_extra_missing` and prints 
 - Site authentication is off by default. `--cookies <file>` passes a cookie file to `yt-dlp`; it must be outside the repository and have owner-only permissions (`chmod 600`). `--cookies-from-browser <browser>` reads an existing browser profile's cookies without launching a browser. The two flags cannot be combined, and cookie values are never logged.
 - Restricted videos (age-gated, members-only, private) fail with `video_restricted`.
 
-`video frames` downloads remote video when necessary, samples 12 cells evenly across its duration, and writes one PNG contact sheet with a timestamp label on every cell. Repeat `--at <seconds>` to add specific cells. Output JSON has `data.path`, `data.duration` and `data.times`; it is independent of transcript output. Sheets are written under `~/.cache/youtube-cli/frames` (or `YOUTUBE_CACHE_DIR/frames`), and failed downloads or renders leave no partial PNG.
+`video frames` downloads remote video when necessary, samples 12 cells evenly across its duration, and writes one PNG Frame Sheet with a timestamp label on every cell. Repeat `--at <seconds>` to add specific cells. Output JSON has `data.path`, `data.duration` and `data.times`; it is independent of transcript output. Sheets are written under `~/.cache/youtube-cli/frames` (or `YOUTUBE_CACHE_DIR/frames`), and failed downloads or renders leave no partial PNG.
 
 Both media commands need `ffmpeg` and `ffprobe` on `PATH` when they probe or render media. Install them with `brew install ffmpeg`.
 
